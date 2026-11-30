@@ -3357,6 +3357,85 @@ static uint64_t pmsav5_insn_ap_read(CPUARMState *env, const ARMCPRegInfo *ri)
     return simple_mpu_ap_bits(env->cp15.pmsav5_insn_ap);
 }
 
+static uint32_t arm9_tcm_size_code(uint32_t bytes)
+{
+    if (bytes < 0x1000 || (bytes & (bytes - 1)) != 0) {
+        return 0;
+    }
+    return ctz32(bytes) - 9;
+}
+
+static uint64_t arm9_tcmtr_read(CPUARMState *env, const ARMCPRegInfo *ri)
+{
+    ARMCPU *cpu = env_archcpu(env);
+    uint32_t itcm = arm9_tcm_size_code(cpu->arm9_itcm_bytes);
+    uint32_t dtcm = arm9_tcm_size_code(cpu->arm9_dtcm_bytes);
+
+    return (itcm << 6) | (dtcm << 18)
+        | (cpu->arm9_itcm_bytes ? 0 : (1U << 2))
+        | (cpu->arm9_dtcm_bytes ? 0 : (1U << 14));
+}
+
+static uint64_t arm9_tcm_region_read(CPUARMState *env,
+                                    const ARMCPRegInfo *ri)
+{
+    return CPREG_FIELD32(env, ri);
+}
+
+static void arm9_tcm_region_reset(CPUARMState *env,
+                                 const ARMCPRegInfo *ri)
+{
+    ARMCPU *cpu = env_archcpu(env);
+    uint32_t bytes = ri->opc2 == 1 ? cpu->arm9_itcm_bytes :
+                                    cpu->arm9_dtcm_bytes;
+
+    CPREG_FIELD32(env, ri) = arm9_tcm_size_code(bytes) << 1;
+}
+
+static void arm9_tcm_region_write(CPUARMState *env,
+                                 const ARMCPRegInfo *ri, uint64_t value)
+{
+    uint32_t code = (value >> 1) & 0x1f;
+    uint64_t window;
+    uint32_t region;
+
+    if (code < 3 || code > 23) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "ARM946 TCM region size code %u is reserved\n", code);
+        return;
+    }
+    window = 1ULL << (code + 9);
+    region = (uint32_t)value & 0xfffff000;
+    if (ri->opc2 == 1) {
+        region = 0;
+    } else {
+        region &= ~((uint32_t)window - 1);
+    }
+    region |= code << 1;
+    CPREG_FIELD32(env, ri) = region;
+    tlb_flush(env_cpu(env));
+}
+
+static const ARMCPRegInfo arm9_tcm_cp_reginfo[] = {
+    { .name = "ARM946_TCMTR", .cp = 15, .crn = 0, .crm = 0,
+      .opc1 = 0, .opc2 = 2, .access = PL1_R,
+      .type = ARM_CP_OVERRIDE | ARM_CP_NO_RAW,
+      .readfn = arm9_tcmtr_read },
+    { .name = "ARM946_DTCM_REGION", .cp = 15, .crn = 9, .crm = 1,
+      .opc1 = 0, .opc2 = 0, .access = PL1_RW,
+      .type = ARM_CP_NO_RAW | ARM_CP_IO,
+      .fieldoffset = offsetof(CPUARMState, cp15.arm9_dtcm_region),
+      .readfn = arm9_tcm_region_read, .writefn = arm9_tcm_region_write,
+      .resetfn = arm9_tcm_region_reset },
+    { .name = "ARM946_ITCM_REGION", .cp = 15, .crn = 9, .crm = 1,
+      .opc1 = 0, .opc2 = 1, .access = PL1_RW,
+      .type = ARM_CP_NO_RAW | ARM_CP_IO,
+      .fieldoffset = offsetof(CPUARMState, cp15.arm9_itcm_region),
+      .readfn = arm9_tcm_region_read, .writefn = arm9_tcm_region_write,
+      .resetfn = arm9_tcm_region_reset },
+    REGINFO_SENTINEL
+};
+
 static uint64_t pmsav7_read(CPUARMState *env, const ARMCPRegInfo *ri)
 {
     uint32_t *u32p = *(uint32_t **)raw_ptr(env, ri);
@@ -7327,6 +7406,9 @@ void register_cp_regs_for_features(ARMCPU *cpu)
             define_arm_cp_regs(cpu, id_pre_v8_midr_cp_reginfo);
         }
         define_arm_cp_regs(cpu, id_cp_reginfo);
+        if (cpu->arm9_tcm) {
+            define_arm_cp_regs(cpu, arm9_tcm_cp_reginfo);
+        }
         if (!arm_feature(env, ARM_FEATURE_PMSA)) {
             define_one_arm_cp_reg(cpu, &id_tlbtr_reginfo);
         } else if (arm_feature(env, ARM_FEATURE_V7)) {
@@ -11159,13 +11241,12 @@ static ARMCacheAttrs combine_cacheattrs(ARMCacheAttrs s1, ARMCacheAttrs s2)
  * @fi: set to fault info if the translation fails
  * @cacheattrs: (if non-NULL) set to the cacheability/shareability attributes
  */
-bool get_phys_addr(CPUARMState *env, target_ulong address,
+static bool get_phys_addr_no_tcm(CPUARMState *env, target_ulong address,
                    MMUAccessType access_type, ARMMMUIdx mmu_idx,
                    hwaddr *phys_ptr, MemTxAttrs *attrs, int *prot,
                    target_ulong *page_size,
                    ARMMMUFaultInfo *fi, ARMCacheAttrs *cacheattrs)
 {
-    struct uc_struct *uc = env->uc;
     if (mmu_idx == ARMMMUIdx_E10_0 ||
         mmu_idx == ARMMMUIdx_E10_1 ||
         mmu_idx == ARMMMUIdx_E10_1_PAN) {
@@ -11324,6 +11405,100 @@ bool get_phys_addr(CPUARMState *env, target_ulong address,
         return get_phys_addr_v5(env, address, access_type, mmu_idx,
                                     phys_ptr, prot, page_size, fi);
     }
+}
+
+static bool arm9_tcm_window(uint32_t region, uint32_t address,
+                           uint32_t *offset)
+{
+    uint32_t code = (region >> 1) & 0x1f;
+    uint64_t size = 1ULL << (code + 9);
+    uint32_t base = region & 0xfffff000;
+    uint64_t delta = (uint64_t)address - base;
+
+    if (delta >= size) {
+        return false;
+    }
+    *offset = delta;
+    return true;
+}
+
+bool get_phys_addr(CPUARMState *env, target_ulong address,
+                   MMUAccessType access_type, ARMMMUIdx mmu_idx,
+                   hwaddr *phys_ptr, MemTxAttrs *attrs, int *prot,
+                   target_ulong *page_size,
+                   ARMMMUFaultInfo *fi, ARMCacheAttrs *cacheattrs)
+{
+    ARMCPU *cpu = env_archcpu(env);
+    uint32_t sctlr, itoff = 0, dtoff = 0;
+    uint32_t itregion, dtregion;
+    bool in_it, in_dt, it_enabled, dt_enabled;
+    bool it_load, dt_load, use_it = false, use_dt = false;
+    uint32_t backing_offset;
+    uint32_t backing_bytes;
+    uint64_t backing_base;
+    bool ret;
+
+    ret = get_phys_addr_no_tcm(env, address, access_type, mmu_idx,
+                               phys_ptr, attrs, prot, page_size, fi,
+                               cacheattrs);
+    if (ret || !cpu->arm9_tcm || mmu_idx == ARMMMUIdx_Stage2 ||
+        !cpu->arm9_tcm_configured) {
+        return ret;
+    }
+
+    sctlr = regime_sctlr(env, mmu_idx);
+    it_enabled = (sctlr & SCTLR_IT) && cpu->arm9_itcm_bytes;
+    dt_enabled = (sctlr & SCTLR_DT) && cpu->arm9_dtcm_bytes;
+    it_load = (sctlr & (1U << 19)) != 0;
+    dt_load = (sctlr & (1U << 17)) != 0;
+    itregion = env->cp15.arm9_itcm_region;
+    dtregion = env->cp15.arm9_dtcm_region;
+    in_it = it_enabled && arm9_tcm_window(itregion, address, &itoff);
+    in_dt = dt_enabled && arm9_tcm_window(dtregion, address, &dtoff);
+
+    if (access_type == MMU_INST_FETCH) {
+        use_it = in_it && !it_load;
+    } else if (access_type == MMU_DATA_STORE) {
+        /* ITCM wins data overlap, including while ITCM is in load mode. */
+        use_it = in_it;
+        use_dt = !use_it && in_dt;
+    } else {
+        if (in_it && !it_load) {
+            use_it = true;
+        } else if (in_it && it_load && in_dt) {
+            /* ITCM load mode sends overlapping data reads to DTCM. */
+            use_dt = true;
+        } else if (!in_it && in_dt && !dt_load) {
+            use_dt = true;
+        }
+    }
+
+    if (use_it || use_dt) {
+        backing_bytes = use_it ? cpu->arm9_itcm_bytes : cpu->arm9_dtcm_bytes;
+        backing_offset = use_it ? itoff : dtoff;
+        backing_base = use_it ? cpu->arm9_itcm_base : cpu->arm9_dtcm_base;
+        *phys_ptr = backing_base + (backing_offset & (backing_bytes - 1));
+        if (access_type == MMU_INST_FETCH) {
+            *prot &= PAGE_EXEC;
+        } else if (access_type == MMU_DATA_STORE) {
+            *prot &= PAGE_WRITE;
+        } else {
+            *prot &= PAGE_READ;
+        }
+        *page_size = TARGET_PAGE_SIZE;
+    } else if (in_it || in_dt) {
+        /* Do not let an external fill for one TCM-window access type poison
+         * later accesses to the same virtual page. This also keeps a fetch
+         * through a DTCM window from caching data permissions. */
+        if (access_type == MMU_INST_FETCH) {
+            *prot &= PAGE_EXEC;
+        } else if (access_type == MMU_DATA_STORE) {
+            *prot &= PAGE_WRITE;
+        } else {
+            *prot &= PAGE_READ;
+        }
+    }
+    return false;
 }
 
 hwaddr arm_cpu_get_phys_page_attrs_debug(CPUState *cs, vaddr addr,

@@ -605,6 +605,10 @@ typedef enum uc_control_type {
     // controle if context_save/restore should work with snapshots
     // Write: @args = (int)
     UC_CTL_CONTEXT_MODE,
+    // Configure ARM946 private TCM backing before execution.
+    // Write: uint32_t itcm_bytes, uint64_t itcm_pa,
+    //        uint32_t dtcm_bytes, uint64_t dtcm_pa.
+    UC_CTL_ARM_TCM,
 } uc_control_type;
 
 /*
@@ -688,6 +692,10 @@ See sample_ctl.c for a detailed example.
     uc_ctl(uc, UC_CTL_WRITE(UC_CTL_TCG_BUFFER_SIZE, 1), (size))
 #define uc_ctl_context_mode(uc, mode)                                          \
     uc_ctl(uc, UC_CTL_WRITE(UC_CTL_CONTEXT_MODE, 1), (mode))
+
+#define uc_ctl_arm_tcm(uc, ib, ip, db, dp) \
+    uc_ctl(uc, UC_CTL_WRITE(UC_CTL_ARM_TCM, 4), (uint32_t)(ib), \
+           (uint64_t)(ip), (uint32_t)(db), (uint64_t)(dp))
 
 // Opaque storage for CPU context, used with uc_context_*()
 struct uc_context;

@@ -3182,6 +3182,27 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
         break;
     }
 
+    case UC_CTL_ARM_TCM:
+#ifdef UNICORN_HAS_ARM
+        if (uc->arch != UC_ARCH_ARM || rw != UC_CTL_IO_WRITE ||
+            uc->nested_level || uc->embedder_ever_executed) {
+            err = UC_ERR_ARG;
+            break;
+        }
+        UC_INIT(uc);
+        {
+            uint32_t ib = va_arg(args, uint32_t);
+            uint64_t ip = va_arg(args, uint64_t);
+            uint32_t db = va_arg(args, uint32_t);
+            uint64_t dp = va_arg(args, uint64_t);
+            err = arm_tcm_configure(uc, ib, ip, db, dp);
+        }
+        restore_jit_state(uc);
+#else
+        err = UC_ERR_ARCH;
+#endif
+        break;
+
     case UC_CTL_CONTEXT_MODE:
 
         UC_INIT(uc);
