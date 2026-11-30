@@ -11247,6 +11247,7 @@ static bool get_phys_addr_no_tcm(CPUARMState *env, target_ulong address,
                    target_ulong *page_size,
                    ARMMMUFaultInfo *fi, ARMCacheAttrs *cacheattrs)
 {
+    struct uc_struct *uc = env->uc;
     if (mmu_idx == ARMMMUIdx_E10_0 ||
         mmu_idx == ARMMMUIdx_E10_1 ||
         mmu_idx == ARMMMUIdx_E10_1_PAN) {
@@ -11428,6 +11429,7 @@ bool get_phys_addr(CPUARMState *env, target_ulong address,
                    target_ulong *page_size,
                    ARMMMUFaultInfo *fi, ARMCacheAttrs *cacheattrs)
 {
+    struct uc_struct *uc = env->uc;
     ARMCPU *cpu = env_archcpu(env);
     uint32_t sctlr, itoff = 0, dtoff = 0;
     uint32_t itregion, dtregion;
