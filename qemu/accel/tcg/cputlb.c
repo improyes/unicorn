@@ -984,6 +984,79 @@ static bool embedder_flat_overlaps(struct uc_struct *uc, int which,
     return false;
 }
 
+/* embedder: the live hooks of `which` (0 read and read-after, 1 write) as
+   bits, rebuilt when a hook joins or leaves the lists. NULL when there are
+   more than 64. */
+static struct embedder_hook_bits *embedder_hook_bits(struct uc_struct *uc, int which)
+{
+    struct embedder_hook_bits *b = &uc->embedder_bits[which];
+    int lists[2] = { which ? UC_HOOK_MEM_WRITE_IDX : UC_HOOK_MEM_READ_IDX,
+                     which ? -1 : UC_HOOK_MEM_READ_AFTER_IDX };
+
+    if (likely(uc->embedder_hook_list_gen &&
+               b->list_gen == uc->embedder_hook_list_gen)) {
+        return b->n <= 64 ? b : NULL;
+    }
+    b->n = 0;
+    b->watched = 0;
+    for (int i = 0; i < 2; i++) {
+        struct list_item *cur;
+        if (lists[i] < 0) {
+            continue;
+        }
+        for (cur = uc->hook[lists[i]].head; cur != NULL; cur = cur->next) {
+            struct hook *hook = (struct hook *)cur->data;
+            if (hook->to_delete) {
+                continue;
+            }
+            if (b->n < 64) {
+                b->h[b->n] = hook;
+                if (hook->embedder_watched) {
+                    b->watched |= UINT64_C(1) << b->n;
+                }
+            }
+            b->n++;
+        }
+    }
+    b->list_gen = uc->embedder_hook_list_gen;
+    return b->n <= 64 ? b : NULL;
+}
+
+/* embedder: embedder_flat_overlaps over the page [page, last], from the
+   hooks that can match it. Which hooks those are changes only with the hook
+   lists; their watched state is applied on each call. */
+static bool embedder_page_overlaps(struct uc_struct *uc, int which,
+                                   hwaddr page, hwaddr last)
+{
+    struct embedder_hook_bits *b = embedder_hook_bits(uc, which);
+    struct embedder_mask_page *m;
+
+    if (!b) {
+        return embedder_flat_overlaps(uc, which, page, last);
+    }
+    m = &uc->embedder_mask_pages[which][(page >> TARGET_PAGE_BITS) & (UC_EMBEDDER_PAGE_CACHE - 1)];
+    if (unlikely(!(m->list_gen == b->list_gen && m->page == page))) {
+        m->page = page;
+        m->list_gen = b->list_gen;
+        m->mask = 0;
+        for (size_t i = 0; i < b->n; i++) {
+            const struct hook *hook = b->h[i];
+            if (hook->begin > hook->end ||
+                (hook->begin <= last && hook->end >= page)) {
+                m->mask |= UINT64_C(1) << i;
+            }
+        }
+    }
+    if (m->mask & ~b->watched) {
+        return true;
+    }
+    if (!(m->mask & b->watched)) {
+        return false;
+    }
+    return (which == 1 && uc->embedder_watch_all_stores) ||
+           embedder_watched(uc, page, last);
+}
+
 /* embedder: watchpoint flags that route a page's data accesses to the slow path,
    where memory hooks run, when a hook range covers the page. */
 static int embedder_page_hook_flags(struct uc_struct *uc, hwaddr page)
@@ -996,9 +1069,9 @@ static int embedder_page_hook_flags(struct uc_struct *uc, hwaddr page)
                e->page == page)) {
         return e->flags;
     }
-    if (embedder_flat_overlaps(uc, 0, page, last))
+    if (embedder_page_overlaps(uc, 0, page, last))
         flags |= BP_MEM_READ;
-    if (embedder_flat_overlaps(uc, 1, page, last))
+    if (embedder_page_overlaps(uc, 1, page, last))
         flags |= BP_MEM_WRITE;
     e->page = page;
     e->gen = uc->embedder_hook_gen;

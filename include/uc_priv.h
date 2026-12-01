@@ -682,6 +682,9 @@ struct uc_struct {
        valid while embedder_hook_gen is unchanged. Bumped on every hook list
        change. */
     uint64_t embedder_hook_gen;
+    /* Bumped only when a hook joins or leaves the hook lists, not when a
+       hook's watched state or the page watches change. */
+    uint64_t embedder_hook_list_gen;
 #define UC_EMBEDDER_PAGE_CACHE 512 /* entries, a power of two */
     struct embedder_hook_page {
         uint64_t page;
@@ -698,8 +701,8 @@ struct uc_struct {
         int flags;
     } embedder_flags_pages[UC_EMBEDDER_PAGE_CACHE];
     /* The live data-access hooks flattened per list (0 read and read-after, 1
-       write), rebuilt when embedder_hook_gen changes: a page-flag miss scans
-       these instead of walking the hook lists. */
+       write), rebuilt when embedder_hook_gen changes: a page-flag miss on a
+       list of more than 64 hooks scans these instead of walking the list. */
     struct embedder_flat_hooks {
         uint64_t gen;
         size_t n, capacity;
@@ -708,6 +711,24 @@ struct uc_struct {
             bool watched;
         } *h;
     } embedder_flat[2];
+    /* The live data-access hooks of each list (0 read and read-after, 1
+       write) as bit positions, valid while embedder_hook_list_gen is
+       unchanged, with the bits of the watched ones. Only the first 64 hooks
+       are kept; with more, page-flag misses scan embedder_flat instead.
+       uc_embedder_set_hook_watched updates `watched` in place. */
+    struct embedder_hook_bits {
+        uint64_t list_gen;
+        size_t n;
+        uint64_t watched;
+        struct hook *h[64];
+    } embedder_bits[2];
+    /* The hooks of embedder_bits[which] whose range wraps or meets a 4 KiB
+       physical page, valid while embedder_hook_list_gen is unchanged. */
+    struct embedder_mask_page {
+        uint64_t page;
+        uint64_t list_gen;
+        uint64_t mask;
+    } embedder_mask_pages[2][UC_EMBEDDER_PAGE_CACHE];
     // embedder: block chains (uc_embedder_set_block_chains). While enabled,
     // every translated block that calls block hooks owns a cell. A block hook
     // may admit the block it was called for (uc_embedder_admit_block). An

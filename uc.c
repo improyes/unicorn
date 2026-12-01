@@ -1115,6 +1115,7 @@ static void clear_deleted_hooks(uc_engine *uc)
     /* The cached hook matches change only when a hook leaves the lists. */
     if (uc->hooks_to_del.head != NULL) {
         uc->embedder_hook_gen++;
+        uc->embedder_hook_list_gen++;
     }
     for (cur = uc->hooks_to_del.head;
          cur != NULL && (hook = (struct hook *)cur->data); cur = cur->next) {
@@ -2055,6 +2056,9 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
         return UC_ERR_NOMEM;
     }
 
+    // embedder: the hook lists change below
+    uc->embedder_hook_list_gen++;
+
     hook->begin = begin;
     hook->end = end;
     hook->type = type;
@@ -2185,6 +2189,7 @@ uc_err uc_hook_del(uc_engine *uc, uc_hook hh)
     UC_INIT(uc);
 
     uc->embedder_hook_gen++;
+    uc->embedder_hook_list_gen++;
 
     // we can't dereference hook->type if hook is invalid
     // so for now we need to iterate over all possible types to remove the hook
@@ -3448,6 +3453,21 @@ uc_err uc_embedder_set_hook_watched(uc_engine *uc, uc_hook hh, bool watched)
     UC_INIT(uc);
     if (hook->embedder_watched != watched) {
         hook->embedder_watched = watched;
+        for (int i = 0; i < 2; i++) {
+            struct embedder_hook_bits *b = &uc->embedder_bits[i];
+            if (b->list_gen != uc->embedder_hook_list_gen) {
+                continue;
+            }
+            for (size_t j = 0; j < b->n && j < 64; j++) {
+                if (b->h[j] == hook) {
+                    if (watched) {
+                        b->watched |= UINT64_C(1) << j;
+                    } else {
+                        b->watched &= ~(UINT64_C(1) << j);
+                    }
+                }
+            }
+        }
         uc->embedder_hook_gen++;
         embedder_flush_tlb_flags(uc);
     }
